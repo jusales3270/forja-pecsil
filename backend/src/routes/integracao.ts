@@ -3,6 +3,7 @@
 // ============================================================
 // Endpoints (só a conta marcada com integracao = true):
 //   POST /api/integracao/os-rascunho               — orçamento ganho vira OS em rascunho
+//   POST /api/integracao/os-rascunho/:ref/liberar  — vai para produção sozinha se o artigo tem roteiro
 //   POST /api/integracao/os-rascunho/:ref/cancelar — orçamento reaberto: cancela o rascunho
 //   GET  /api/integracao/os-rascunho/:ref          — situação da OS e materiais (espelho)
 //   PUT  /api/integracao/materiais                 — catálogo de materiais do Almoxarifado
@@ -10,8 +11,11 @@
 //   GET  /api/integracao/desenhos/:id/arquivo      — o arquivo do desenho (stream)
 //   GET  /api/integracao/faltas-chegada            — faltas de peças na chegada ao Desbaste (abertas + resolvidas recentes)
 //
-// O rascunho NÃO cria lote nem OP e não avisa estação: fica fora do Tótem e do
-// Painel até o PCP completar o Artigo e liberar (POST /os/:id/liberar).
+// Orçamento ganho vai direto para a produção (decisão do proprietário, 30/11/2026):
+// com o roteiro do artigo, a OS já nasce aberta, com o número orçamento/item, lotes,
+// OPs e aviso à 1ª estação (lib/os-liberacao-auto.ts). Sem roteiro, fica em rascunho
+// (fora do Tótem e do Painel) e a conferência da integração libera quando o roteiro
+// existir. O PCP ainda pode liberar à mão (POST /os/:id/liberar).
 // Idempotente pela referência (item do orçamento): reenviar devolve o mesmo.
 // ============================================================
 
@@ -22,7 +26,8 @@ import { buscaDoMaterial } from '../lib/materiais-busca.js';
 import { listarDesenhosParaBiblioteca } from '../lib/desenhos-integracao.js';
 import { listarFaltasParaIntegracao } from '../lib/conferencia-chegada.js';
 import { obterArquivoStream } from '../lib/storage.js';
-import { ORIGEM_TREINO, PREFIXO_PROVISORIO, PREFIXO_TREINO, criarEvento } from '../lib/os-producao.js';
+import { ORIGEM_TREINO, PREFIXO_PROVISORIO, PREFIXO_TREINO, criarEvento, type AvisoChegada } from '../lib/os-producao.js';
+import { liberarDoOrcamento } from '../lib/os-liberacao-auto.js';
 
 const TIPOS = ['forma', 'bloco', 'fundo_forma', 'fundo_bloco', 'molde', 'arruela', 'cabeca_sopro', 'forminha', 'puncao', 'funil'] as const;
 
@@ -80,6 +85,15 @@ const resumo = (os: { id: string; codigoGrv: string; status: string; artigoId: s
 
 export async function integracaoRoutes(app: FastifyInstance) {
   // ---------------- RASCUNHO DE OS ----------------
+  /** Libera a OS do orçamento se o artigo já tem roteiro e avisa a 1ª estação depois do commit. */
+  const liberarSePuder = async (osId: string, autorId: string) => {
+    const lib = await liberarDoOrcamento(osId, autorId);
+    if (lib.liberada) for (const a of lib.avisos as AvisoChegada[]) (app as any).io?.to(`estacao:${a.etapaId}`).emit('op:nova-na-fila', a);
+    return lib;
+  };
+  const semAvisos = (lib: Awaited<ReturnType<typeof liberarDoOrcamento>>) =>
+    lib.liberada ? { liberada: true, codigoGrv: lib.codigoGrv } : { liberada: false, motivo: lib.motivo, mensagem: lib.mensagem };
+
   app.post('/integracao/os-rascunho', { onRequest: [exigirIntegracao] }, async (request, reply) => {
     const parsed = rascunhoSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: 'invalid_input', message: parsed.error.issues[0]?.message ?? 'Dados inválidos', details: parsed.error.flatten() });
@@ -87,7 +101,11 @@ export async function integracaoRoutes(app: FastifyInstance) {
     const autorId = (request.user as any).pessoaId;
 
     const ja = await prisma.oS.findUnique({ where: { refExterna: d.refExterna } });
-    if (ja) return { data: { ...resumo(ja), criado: false } };
+    if (ja) {
+      const lib = await liberarSePuder(ja.id, (request.user as any).pessoaId);
+      const atual = lib.liberada ? await prisma.oS.findUnique({ where: { id: ja.id } }) : ja;
+      return { data: { ...resumo(atual ?? ja), criado: false, liberacao: semAvisos(lib) } };
+    }
 
     const prefixo = d.treino ? PREFIXO_TREINO : PREFIXO_PROVISORIO;
     const codigo = d.codigoProvisorio.toUpperCase().startsWith(prefixo) ? d.codigoProvisorio : `${prefixo}${d.codigoProvisorio}`;
@@ -133,7 +151,22 @@ export async function integracaoRoutes(app: FastifyInstance) {
       });
       return criada;
     });
-    return reply.code(201).send({ data: { ...resumo(os), criado: true } });
+    // Ganhou → produção: com roteiro, a OS já sai aberta.
+    const lib = d.treino ? null : await liberarSePuder(os.id, autorId);
+    const atual = lib?.liberada ? await prisma.oS.findUnique({ where: { id: os.id } }) : os;
+    return reply.code(201).send({ data: { ...resumo(atual ?? os), criado: true, liberacao: lib ? semAvisos(lib) : null } });
+  });
+
+  // ---------------- LIBERAR (orçamento ganho → produção) ----------------
+  // A plataforma chama a cada conferência enquanto a OS está em rascunho: assim que o roteiro do
+  // artigo existir, a OS vai sozinha para a produção.
+  app.post('/integracao/os-rascunho/:ref/liberar', { onRequest: [exigirIntegracao] }, async (request, reply) => {
+    const { ref } = z.object({ ref: z.string().min(1).max(100) }).parse(request.params);
+    const os = await prisma.oS.findUnique({ where: { refExterna: ref } });
+    if (!os) return reply.code(404).send({ error: 'not_found', message: 'Sem OS para esta referência.' });
+    const lib = await liberarSePuder(os.id, (request.user as any).pessoaId);
+    const atual = lib.liberada ? await prisma.oS.findUnique({ where: { id: os.id } }) : os;
+    return { data: { ...resumo(atual ?? os), liberacao: semAvisos(lib) } };
   });
 
   app.post('/integracao/os-rascunho/:ref/cancelar', { onRequest: [exigirIntegracao] }, async (request, reply) => {

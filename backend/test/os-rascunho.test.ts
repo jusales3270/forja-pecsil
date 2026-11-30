@@ -218,3 +218,84 @@ describe('integração: rascunho de TREINO', () => {
     assert.equal(await prisma.oS.count({ where: { id: d.id } }), 0);
   });
 });
+
+// Orçamento ganho vai direto para a produção (decisão do proprietário, 30/11/2026).
+describe('integração: liberação automática do orçamento ganho', () => {
+  const COM_ROTEIRO = `TEST-AUTO-COM-${SUFIXO}`;
+  const SEM_ROTEIRO = `TEST-AUTO-SEM-${SUFIXO}`;
+  let comRoteiroId: string;
+  let semRoteiroId: string;
+
+  before(async () => {
+    const a = await prisma.artigo.create({ data: { codigo: COM_ROTEIRO, descricao: 'FORMA COM ROTEIRO', tipoProduto: 'forma', clienteId, status: 'ativo', criadoPorId: pcpId } });
+    artigoIds.add(a.id);
+    comRoteiroId = a.id;
+    await prisma.operacaoArtigo.create({ data: { artigoId: a.id, etapaId, codigoOp: '10', ordem: 0, tipoServico: 'Teste', tempoUnitMin: 3 } });
+    await prisma.operacaoArtigo.create({ data: { artigoId: a.id, etapaId, codigoOp: '20', ordem: 1, tipoServico: 'Teste', tempoUnitMin: 2 } });
+    const b = await prisma.artigo.create({ data: { codigo: SEM_ROTEIRO, descricao: 'FORMA SEM ROTEIRO', tipoProduto: 'forma', clienteId, status: 'ativo', criadoPorId: pcpId } });
+    artigoIds.add(b.id);
+    semRoteiroId = b.id;
+  });
+
+  test('artigo com roteiro: a OS já nasce aberta, com o número orçamento/item, lotes e OPs', async () => {
+    const r = await post('/api/integracao/os-rascunho', tokenIntegracao, rascunho('auto-0001', {
+      codigoProvisorio: `ORC-9${SUFIXO}/1`, artigo: { forjaId: comRoteiroId, codigo: COM_ROTEIRO, descricao: 'FORMA COM ROTEIRO', tipoProduto: 'forma' },
+    }));
+    assert.equal(r.statusCode, 201, r.body);
+    const d = r.json().data;
+    osIds.add(d.id);
+    assert.equal(d.status, 'aberta');
+    assert.equal(d.codigoGrv, `9${SUFIXO}/1`);
+    assert.deepEqual(d.liberacao, { liberada: true, codigoGrv: `9${SUFIXO}/1` });
+    const os = await prisma.oS.findUnique({ where: { id: d.id }, include: { lotes: { include: { opsLote: true } } } });
+    assert.equal(os?.lotes.length, 1);
+    assert.equal(os?.lotes[0].opsLote.length, 2);
+    assert.ok(os?.liberadaEm);
+    const ev = await prisma.eventoOS.findFirst({ where: { osId: d.id, tipo: 'os_liberada' } });
+    assert.equal((ev?.payload as any)?.automatica, true);
+  });
+
+  test('artigo sem roteiro: fica em rascunho e vai sozinho quando o roteiro existe; liberar de novo não duplica', async () => {
+    const r = await post('/api/integracao/os-rascunho', tokenIntegracao, rascunho('auto-0002', {
+      codigoProvisorio: `ORC-9${SUFIXO}/2`, artigo: { forjaId: semRoteiroId, codigo: SEM_ROTEIRO, descricao: 'FORMA SEM ROTEIRO', tipoProduto: 'forma' },
+    }));
+    assert.equal(r.statusCode, 201, r.body);
+    const d = r.json().data;
+    osIds.add(d.id);
+    assert.equal(d.status, 'rascunho');
+    assert.equal(d.liberacao.motivo, 'artigo_sem_roteiro');
+    const antes = await post('/api/integracao/os-rascunho/auto-0002/liberar', tokenIntegracao);
+    assert.equal(antes.json().data.status, 'rascunho');
+    await prisma.operacaoArtigo.create({ data: { artigoId: semRoteiroId, etapaId, codigoOp: '10', ordem: 0, tipoServico: 'Teste', tempoUnitMin: 3 } });
+    const depois = await post('/api/integracao/os-rascunho/auto-0002/liberar', tokenIntegracao);
+    assert.equal(depois.statusCode, 200, depois.body);
+    assert.equal(depois.json().data.status, 'aberta');
+    assert.equal(depois.json().data.codigoGrv, `9${SUFIXO}/2`);
+    const de_novo = await post('/api/integracao/os-rascunho/auto-0002/liberar', tokenIntegracao);
+    assert.equal(de_novo.json().data.liberacao.motivo, 'nao_e_rascunho');
+    const lotes = await prisma.lote.count({ where: { osId: d.id } });
+    assert.equal(lotes, 1);
+    const soPcp = await post('/api/integracao/os-rascunho/auto-0002/liberar', tokenPcp);
+    assert.equal(soPcp.statusCode, 403);
+  });
+
+  test('número já usado (orçamento refaturado): ganha sufixo', async () => {
+    const r = await post('/api/integracao/os-rascunho', tokenIntegracao, rascunho('auto-0003', {
+      codigoProvisorio: `9${SUFIXO}/1`, artigo: { forjaId: comRoteiroId, codigo: COM_ROTEIRO, descricao: 'FORMA COM ROTEIRO', tipoProduto: 'forma' },
+    }));
+    assert.equal(r.statusCode, 201, r.body);
+    osIds.add(r.json().data.id);
+    assert.equal(r.json().data.codigoGrv, `9${SUFIXO}/1-2`);
+  });
+
+  test('treino com roteiro não vai para produção', async () => {
+    const r = await post('/api/integracao/os-rascunho', tokenIntegracao, rascunho('auto-0004', {
+      treino: true, codigoProvisorio: `T-9${SUFIXO}/1`, artigo: { forjaId: comRoteiroId, codigo: COM_ROTEIRO, descricao: 'FORMA COM ROTEIRO', tipoProduto: 'forma' },
+    }));
+    assert.equal(r.statusCode, 201, r.body);
+    osIds.add(r.json().data.id);
+    assert.equal(r.json().data.status, 'rascunho');
+    const lib = await post('/api/integracao/os-rascunho/auto-0004/liberar', tokenIntegracao);
+    assert.equal(lib.json().data.liberacao.motivo, 'treino');
+  });
+});
