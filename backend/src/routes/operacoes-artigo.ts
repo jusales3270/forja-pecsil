@@ -15,7 +15,7 @@ import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../db/prisma.js';
 import { buscarRoteiroPadrao } from '../data/roteiros-padrao.js';
-import { operacoesDoRoteiro, resolverTipos } from '../lib/aplicar-roteiro.js';
+import { editarRoteiro, operacoesDoRoteiro, resolverTipos } from '../lib/aplicar-roteiro.js';
 import { exigirModulo } from '../lib/acessos.js';
 
 const criarOperacaoSchema = z.object({
@@ -45,6 +45,16 @@ const aplicarRoteiroSchema = z.object({
   roteiroId: z.string().min(1, 'roteiroId é obrigatório'),
   /** true = apaga as operações existentes antes de aplicar */
   substituir: z.boolean().default(false),
+  /** Etapas como o PCP deixou no modal (removidas, incluídas, reordenadas). Ausente = o modelo inteiro. */
+  etapas: z
+    .array(
+      z.union([
+        z.object({ doRoteiro: z.number().int().nonnegative() }),
+        z.object({ codigoTipoServico: z.number().int() }),
+      ]),
+    )
+    .min(1, 'O roteiro precisa de pelo menos uma etapa')
+    .optional(),
 });
 
 const reordenarSchema = z.object({
@@ -372,11 +382,19 @@ export async function operacoesArtigoRoutes(app: FastifyInstance) {
         });
       }
 
-      const roteiro = buscarRoteiroPadrao(parsed.data.roteiroId);
-      if (!roteiro) {
+      const modelo = buscarRoteiroPadrao(parsed.data.roteiroId);
+      if (!modelo) {
         return reply.code(404).send({
           error: 'roteiro_nao_encontrado',
           message: 'Roteiro padrão não encontrado',
+        });
+      }
+
+      const roteiro = parsed.data.etapas ? await editarRoteiro(modelo, parsed.data.etapas) : modelo;
+      if (!roteiro) {
+        return reply.code(400).send({
+          error: 'validation_error',
+          message: 'Etapa fora do roteiro. Reabra o modal e tente de novo.',
         });
       }
 

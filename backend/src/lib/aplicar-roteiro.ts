@@ -29,6 +29,40 @@ export async function resolverTipos(roteiro: RoteiroPadrao) {
   return { porCodigo, faltando: codigos.filter((c) => !porCodigo.has(c)) };
 }
 
+/**
+ * Etapa do roteiro como o PCP deixou antes de aplicar: uma operação do modelo
+ * (pelo índice) ou um Tipo de Serviço do catálogo incluído à mão.
+ */
+export type EtapaEditada = { doRoteiro: number } | { codigoTipoServico: number };
+
+/**
+ * O modelo com as etapas na ordem e na seleção do PCP. Etapa incluída à mão
+ * entra sem tempo nem instrução (o PCP completa depois, na operação) e herda
+ * do catálogo se exige inspeção. Devolve null se algum índice não existe.
+ */
+export async function editarRoteiro(roteiro: RoteiroPadrao, etapas: EtapaEditada[]): Promise<RoteiroPadrao | null> {
+  if (etapas.some((e) => 'doRoteiro' in e && !roteiro.operacoes[e.doRoteiro])) return null;
+  const incluidos = etapas.flatMap((e) => ('codigoTipoServico' in e ? [e.codigoTipoServico] : []));
+  const tipos = incluidos.length
+    ? await prisma.tipoServico.findMany({ where: { codigo: { in: incluidos } }, select: { codigo: true, exigeInspecao: true } })
+    : [];
+  const inspecao = new Map(tipos.map((t) => [t.codigo!, t.exigeInspecao]));
+  return {
+    ...roteiro,
+    operacoes: etapas.map((e) =>
+      'doRoteiro' in e
+        ? roteiro.operacoes[e.doRoteiro]
+        : {
+            codigoTipoServico: e.codigoTipoServico,
+            observacoes: '',
+            tempoUnitMin: 0,
+            tempoSetupMin: 0,
+            exigeInspecao: inspecao.get(e.codigoTipoServico) ?? false,
+          },
+    ),
+  };
+}
+
 /** As operações do roteiro prontas para gravar num artigo (sequência 10, 20, 30…). */
 export function operacoesDoRoteiro(
   artigoId: string,

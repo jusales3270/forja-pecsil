@@ -14,6 +14,7 @@ import {
   loginAsAdmin,
 } from './helpers.js';
 import { prisma } from '../src/db/prisma.js';
+import { buscarRoteiroPadrao } from '../src/data/roteiros-padrao.js';
 
 describe('Roteiros Padrão — Catálogo e Aplicação', () => {
   let app: FastifyInstance;
@@ -266,6 +267,49 @@ describe('Roteiros Padrão — Catálogo e Aplicação', () => {
     assert.equal(editada.statusCode, 200);
     const persistida = await prisma.operacaoArtigo.findUniqueOrThrow({ where: { id: ops[2].id } });
     assert.equal(persistida.tempoUnitMin, 4.5);
+  });
+
+  test('Aplica roteiro editado: etapas tiradas, reordenadas e incluída do catálogo', async () => {
+    const headers = { authorization: `Bearer ${token}` };
+    const modelo = buscarRoteiroPadrao('fundicao-grv')!;
+    const incluido = modelo.operacoes[0].codigoTipoServico;
+
+    const res = await app.inject({
+      method: 'POST',
+      url: `/api/artigos/${artigoId}/operacoes/aplicar-roteiro`,
+      headers,
+      payload: {
+        roteiroId: 'fundicao-grv',
+        substituir: true,
+        etapas: [{ doRoteiro: 2 }, { doRoteiro: 0 }, { codigoTipoServico: incluido }],
+      },
+    });
+    assert.equal(res.statusCode, 201);
+    assert.equal(res.json().meta.criadas, 3);
+
+    const ops = (await app.inject({ method: 'GET', url: `/api/artigos/${artigoId}/operacoes`, headers })).json().data;
+    assert.deepEqual(ops.map((o: any) => o.codigoOp), ['10', '20', '30']);
+    assert.equal(ops[0].observacoes, modelo.operacoes[2].observacoes);
+    assert.equal(ops[1].observacoes, modelo.operacoes[0].observacoes);
+    // Incluída à mão: sem tempo nem instrução, o PCP completa depois.
+    assert.equal(ops[2].tempoUnitMin, 0);
+    assert.equal(ops[2].observacoes, '');
+
+    const foraDoModelo = await app.inject({
+      method: 'POST',
+      url: `/api/artigos/${artigoId}/operacoes/aplicar-roteiro`,
+      headers,
+      payload: { roteiroId: 'fundicao-grv', substituir: true, etapas: [{ doRoteiro: 999 }] },
+    });
+    assert.equal(foraDoModelo.statusCode, 400);
+
+    const vazio = await app.inject({
+      method: 'POST',
+      url: `/api/artigos/${artigoId}/operacoes/aplicar-roteiro`,
+      headers,
+      payload: { roteiroId: 'fundicao-grv', substituir: true, etapas: [] },
+    });
+    assert.equal(vazio.statusCode, 400);
   });
 
 });

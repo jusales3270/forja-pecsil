@@ -1,9 +1,10 @@
 // ============================================================
 // Forja - Modal: aplicar roteiro padrão no Artigo
-// Escolha manual do modelo, com prévia antes de aplicar
+// Escolha manual do modelo; clicar no modelo abre as etapas pra editar
+// (tirar, incluir do catálogo de Tipos de Serviço, reordenar) antes de aplicar
 // ============================================================
 
-import { useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Modal } from '../../../components/Modal';
 import { useTheme } from '../../../lib/theme-store';
 import {
@@ -12,6 +13,36 @@ import {
   formatarMinutos,
   type RoteiroPadrao,
 } from '../../../hooks/useRoteirosPadrao';
+import { useTiposServicoList, type TipoServico } from '../../../hooks/useTiposServico';
+
+/** Uma linha do roteiro em edição. doRoteiro = índice no modelo; null = incluída do catálogo. */
+interface EtapaLinha {
+  chave: string;
+  doRoteiro: number | null;
+  codigoTipoServico: number;
+  tipoServico: string | null;
+  etapa: string | null;
+  observacoes: string;
+  tempoUnitMin: number;
+  tempoSetupMin: number;
+  exigeInspecao: boolean;
+  naoEncontrado: boolean;
+}
+
+function linhasDoRoteiro(r: RoteiroPadrao): EtapaLinha[] {
+  return r.operacoes.map((op, i) => ({
+    chave: `r${i}`,
+    doRoteiro: i,
+    codigoTipoServico: op.codigoTipoServico,
+    tipoServico: op.tipoServico,
+    etapa: op.etapa,
+    observacoes: op.observacoes,
+    tempoUnitMin: op.tempoUnitMin,
+    tempoSetupMin: op.tempoSetupMin,
+    exigeInspecao: op.exigeInspecao,
+    naoEncontrado: op.naoEncontrado,
+  }));
+}
 
 interface Props {
   artigoId: string;
@@ -47,6 +78,15 @@ function classesTema(claro: boolean) {
         badgeConferir: 'bg-amber-100 text-amber-800 border-amber-400',
         badgeFalta: 'bg-red-100 text-red-800 border-red-400',
         badgeInsp: 'bg-purple-100 text-purple-800 border-purple-300',
+        badgeNova: 'bg-emerald-100 text-emerald-800 border-emerald-300',
+        botaoIcone: 'text-slate-500 hover:text-slate-900 hover:bg-slate-100',
+        botaoRemover: 'text-slate-400 hover:text-red-600 hover:bg-red-50',
+        botaoIncluir: 'border-slate-300 text-slate-700 hover:border-forja-500 hover:text-forja-600',
+        painel: 'border-slate-300 bg-white shadow-lg',
+        busca: 'bg-white border-slate-300 text-slate-900 placeholder:text-slate-400',
+        grupo: 'bg-slate-100 text-slate-500',
+        opcao: 'hover:bg-slate-50 text-slate-800',
+        rodape: 'border-slate-200',
       }
     : {
         texto: 'text-neutral-400',
@@ -73,6 +113,15 @@ function classesTema(claro: boolean) {
         badgeConferir: 'bg-amber-500/15 text-amber-400 border-amber-500/30',
         badgeFalta: 'bg-red-500/15 text-red-400 border-red-500/30',
         badgeInsp: 'bg-purple-500/15 text-purple-400 border-purple-500/30',
+        badgeNova: 'bg-emerald-500/15 text-emerald-400 border-emerald-500/30',
+        botaoIcone: 'text-neutral-500 hover:text-neutral-100 hover:bg-neutral-800',
+        botaoRemover: 'text-neutral-500 hover:text-red-400 hover:bg-red-500/10',
+        botaoIncluir: 'border-neutral-700 text-neutral-300 hover:border-forja-500 hover:text-forja-400',
+        painel: 'border-neutral-700 bg-neutral-900 shadow-xl',
+        busca: 'bg-neutral-950 border-neutral-700 text-neutral-100 placeholder:text-neutral-600',
+        grupo: 'bg-neutral-950 text-neutral-500',
+        opcao: 'hover:bg-neutral-800/60 text-neutral-200',
+        rodape: 'border-neutral-800',
       };
 }
 
@@ -91,13 +140,68 @@ export function AplicarRoteiroModal({
   const [erro, setErro] = useState<string | null>(null);
   const [precisaConfirmar, setPrecisaConfirmar] = useState(false);
 
+  const [etapas, setEtapas] = useState<EtapaLinha[]>([]);
+  const proximaChave = useRef(0);
+  const editorRef = useRef<HTMLDivElement>(null);
+
   const selecionado = roteiros?.find((r) => r.id === selecionadoId) ?? null;
 
+  // Clicou no modelo: as etapas dele viram editáveis e a tela desce até elas.
+  useEffect(() => {
+    if (!selecionadoId) return;
+    editorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, [selecionadoId]);
+
+  const editado =
+    !!selecionado &&
+    (etapas.length !== selecionado.operacoes.length || etapas.some((e, i) => e.doRoteiro !== i));
+  const tempoTotal = etapas.reduce((acc, e) => acc + e.tempoUnitMin + e.tempoSetupMin, 0);
+
+  function mudarEtapas(novas: EtapaLinha[]) {
+    setEtapas(novas);
+    setPrecisaConfirmar(false);
+    setErro(null);
+  }
+
+  function mover(idx: number, delta: number) {
+    const alvo = idx + delta;
+    if (alvo < 0 || alvo >= etapas.length) return;
+    const novas = [...etapas];
+    [novas[idx], novas[alvo]] = [novas[alvo], novas[idx]];
+    mudarEtapas(novas);
+  }
+
+  function incluir(tipos: TipoServico[]) {
+    mudarEtapas([
+      ...etapas,
+      ...tipos.map((t) => ({
+        chave: `n${proximaChave.current++}`,
+        doRoteiro: null,
+        codigoTipoServico: t.codigo!,
+        tipoServico: t.nome,
+        etapa: t.etapa?.nome ?? null,
+        observacoes: '',
+        tempoUnitMin: 0,
+        tempoSetupMin: 0,
+        exigeInspecao: t.exigeInspecao,
+        naoEncontrado: false,
+      })),
+    ]);
+  }
+
   async function handleAplicar(substituir = false) {
-    if (!selecionado) return;
+    if (!selecionado || etapas.length === 0) return;
     setErro(null);
     try {
-      await aplicar.mutateAsync({ roteiroId: selecionado.id, substituir });
+      await aplicar.mutateAsync({
+        roteiroId: selecionado.id,
+        substituir,
+        etapas: editado
+          ? etapas.map((e) =>
+              e.doRoteiro != null ? { doRoteiro: e.doRoteiro } : { codigoTipoServico: e.codigoTipoServico },
+            )
+          : undefined,
+      });
       onClose();
     } catch (e: any) {
       const codigo = e?.response?.data?.error;
@@ -128,7 +232,7 @@ export function AplicarRoteiroModal({
           </button>
           <button
             onClick={() => handleAplicar(precisaConfirmar)}
-            disabled={!selecionado || aplicar.isPending}
+            disabled={!selecionado || etapas.length === 0 || aplicar.isPending}
             className={`px-5 py-2 text-sm font-medium rounded-lg transition disabled:opacity-40 ${
               precisaConfirmar
                 ? 'bg-red-600 hover:bg-red-700 text-white'
@@ -138,18 +242,21 @@ export function AplicarRoteiroModal({
             {aplicar.isPending
               ? 'Aplicando...'
               : precisaConfirmar
-                ? `Substituir ${totalOperacoesExistentes} e aplicar ${selecionado?.totalOperacoes ?? 0}`
-                : selecionado
-                  ? `Aplicar ${selecionado.totalOperacoes} operações`
-                  : 'Selecione um roteiro'}
+                ? `Substituir ${totalOperacoesExistentes} e aplicar ${etapas.length}`
+                : !selecionado
+                  ? 'Selecione um roteiro'
+                  : etapas.length === 0
+                    ? 'Inclua ao menos uma etapa'
+                    : `Aplicar ${etapas.length} operações`}
           </button>
         </>
       }
     >
       <div className="space-y-4">
         <p className={`text-sm ${T.texto}`}>
-          Escolha um modelo de processo. As operações entram já na sequência
-          correta, com tempos e instruções — e podem ser editadas depois, uma a uma.
+          Escolha um modelo de processo. Ao clicar nele, as etapas abrem logo
+          abaixo: dá pra tirar, incluir outras e mudar a ordem antes de aplicar.
+          Tempos e instruções podem ser ajustados depois, operação a operação.
         </p>
 
         {precisaConfirmar && (
@@ -176,7 +283,12 @@ export function AplicarRoteiroModal({
                 T={T}
                 selecionado={r.id === selecionadoId}
                 onSelecionar={() => {
+                  if (r.id === selecionadoId) {
+                    editorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                    return;
+                  }
                   setSelecionadoId(r.id);
+                  setEtapas(linhasDoRoteiro(r));
                   setPrecisaConfirmar(false);
                   setErro(null);
                 }}
@@ -185,23 +297,31 @@ export function AplicarRoteiroModal({
           </div>
         )}
 
-        {/* Prévia do roteiro selecionado */}
+        {/* Etapas do roteiro selecionado, editáveis */}
         {selecionado && (
-          <div>
-            <div className="flex items-center justify-between mb-2">
+          <div ref={editorRef} className="scroll-mt-2">
+            <div className="flex items-center justify-between mb-2 gap-2">
               <h4 className={`text-sm font-semibold ${T.titulo}`}>
-                Sequência do processo
+                Etapas do processo
+                {editado && (
+                  <button
+                    type="button"
+                    onClick={() => mudarEtapas(linhasDoRoteiro(selecionado))}
+                    className={`ml-3 text-xs font-normal underline ${T.sub}`}
+                  >
+                    desfazer alterações
+                  </button>
+                )}
               </h4>
               <span className={`text-xs ${T.sub}`}>
-                {selecionado.totalOperacoes} operações ·{' '}
-                {formatarMinutos(selecionado.tempoTotalUnitMin)} por peça
+                {etapas.length} operações · {formatarMinutos(tempoTotal)} por peça
               </span>
             </div>
 
-            <div className={`rounded-lg overflow-hidden max-h-72 overflow-y-auto ${T.tabelaBorda}`}>
+            <div className={`rounded-lg overflow-hidden max-h-80 overflow-y-auto ${T.tabelaBorda}`}>
               <table className="w-full text-xs">
                 <thead
-                  className={`uppercase tracking-wide sticky top-0 ${T.thead}`}
+                  className={`uppercase tracking-wide sticky top-0 z-10 ${T.thead}`}
                 >
                   <tr>
                     <th className="text-left px-3 py-2 w-12">Seq</th>
@@ -209,13 +329,21 @@ export function AplicarRoteiroModal({
                     <th className="text-left px-3 py-2">Serviço</th>
                     <th className="text-left px-3 py-2">O que fazer</th>
                     <th className="text-right px-3 py-2 w-16">Tempo</th>
+                    <th className="px-2 py-2 w-20"><span className="sr-only">Ações</span></th>
                   </tr>
                 </thead>
                 <tbody className={`divide-y ${T.divisor}`}>
-                  {selecionado.operacoes.map((op) => (
-                    <tr key={op.ordem} className={T.linhaHover}>
+                  {etapas.length === 0 && (
+                    <tr>
+                      <td colSpan={6} className={`px-3 py-6 text-center ${T.sub}`}>
+                        Nenhuma etapa. Inclua pelo menos uma abaixo.
+                      </td>
+                    </tr>
+                  )}
+                  {etapas.map((op, idx) => (
+                    <tr key={op.chave} className={T.linhaHover}>
                       <td className={`px-3 py-2 font-mono ${T.seq}`}>
-                        {op.codigoOp}
+                        {(idx + 1) * 10}
                       </td>
                       <td className={`px-3 py-2 font-mono font-semibold ${T.cod}`}>
                         {op.codigoTipoServico}
@@ -233,7 +361,20 @@ export function AplicarRoteiroModal({
                         )}
                       </td>
                       <td className={`px-3 py-2 whitespace-pre-line ${T.oQueFazer}`}>
-                        {op.observacoes}
+                        {op.doRoteiro == null ? (
+                          <span className={`italic ${T.sub}`}>
+                            preencher depois na operação
+                          </span>
+                        ) : (
+                          op.observacoes
+                        )}
+                        {op.doRoteiro == null && (
+                          <span
+                            className={`ml-2 inline-block px-1.5 py-0.5 text-[9px] uppercase border rounded ${T.badgeNova}`}
+                          >
+                            incluída
+                          </span>
+                        )}
                         {op.exigeInspecao && (
                           <span
                             className={`ml-2 inline-block px-1.5 py-0.5 text-[9px] uppercase border rounded ${T.badgeInsp}`}
@@ -243,18 +384,53 @@ export function AplicarRoteiroModal({
                         )}
                       </td>
                       <td className={`px-3 py-2 text-right font-mono ${T.tempo}`}>
-                        {formatarMinutos(op.tempoUnitMin)}
+                        {op.doRoteiro == null ? '—' : formatarMinutos(op.tempoUnitMin)}
                         {op.tempoSetupMin > 0 && (
                           <div className={`text-[10px] ${T.setup}`}>
                             +{op.tempoSetupMin}min setup
                           </div>
                         )}
                       </td>
+                      <td className="px-2 py-2">
+                        <div className="flex items-center justify-end gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() => mover(idx, -1)}
+                            disabled={idx === 0}
+                            title="Subir"
+                            aria-label="Subir etapa"
+                            className={`w-6 h-6 rounded disabled:opacity-20 ${T.botaoIcone}`}
+                          >
+                            ↑
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => mover(idx, 1)}
+                            disabled={idx === etapas.length - 1}
+                            title="Descer"
+                            aria-label="Descer etapa"
+                            className={`w-6 h-6 rounded disabled:opacity-20 ${T.botaoIcone}`}
+                          >
+                            ↓
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => mudarEtapas(etapas.filter((_, i) => i !== idx))}
+                            title="Excluir etapa"
+                            aria-label="Excluir etapa"
+                            className={`w-6 h-6 rounded ${T.botaoRemover}`}
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      </td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             </div>
+
+            <SeletorEtapas T={T} onIncluir={incluir} />
 
             <p className={`text-[11px] mt-2 ${T.sub}`}>Origem: {selecionado.origem}</p>
           </div>
@@ -316,5 +492,128 @@ function CardRoteiro({
         </div>
       </div>
     </button>
+  );
+}
+
+// ============================================================
+
+/** Dropdown rolável com o catálogo de Tipos de Serviço; marca um ou vários e inclui no fim. */
+function SeletorEtapas({
+  T,
+  onIncluir,
+}: {
+  T: ReturnType<typeof classesTema>;
+  onIncluir: (tipos: TipoServico[]) => void;
+}) {
+  const [aberto, setAberto] = useState(false);
+  const [busca, setBusca] = useState('');
+  const [marcados, setMarcados] = useState<Set<string>>(new Set());
+  const { data: tipos, isLoading } = useTiposServicoList({ ativo: true });
+
+  // Só entra quem tem código: o roteiro resolve as etapas pelo código do catálogo.
+  const grupos = useMemo(() => {
+    const termo = busca.trim().toLowerCase();
+    const filtrados = (tipos ?? []).filter(
+      (t) =>
+        t.codigo != null &&
+        (!termo ||
+          t.nome.toLowerCase().includes(termo) ||
+          String(t.codigo).includes(termo) ||
+          (t.etapa?.nome ?? '').toLowerCase().includes(termo)),
+    );
+    const porEtapa = new Map<string, TipoServico[]>();
+    for (const t of filtrados) {
+      const nome = t.etapa?.nome ?? 'Sem estação';
+      porEtapa.set(nome, [...(porEtapa.get(nome) ?? []), t]);
+    }
+    return [...porEtapa.entries()];
+  }, [tipos, busca]);
+
+  function alternar(id: string) {
+    const novo = new Set(marcados);
+    if (novo.has(id)) novo.delete(id);
+    else novo.add(id);
+    setMarcados(novo);
+  }
+
+  function fechar() {
+    setAberto(false);
+    setBusca('');
+    setMarcados(new Set());
+  }
+
+  function confirmar() {
+    // Mantém a ordem do catálogo, que segue a sequência produtiva.
+    onIncluir((tipos ?? []).filter((t) => marcados.has(t.id)));
+    fechar();
+  }
+
+  if (!aberto) {
+    return (
+      <button
+        type="button"
+        onClick={() => setAberto(true)}
+        className={`mt-2 w-full py-2 text-sm rounded-lg border border-dashed transition ${T.botaoIncluir}`}
+      >
+        + Incluir etapas
+      </button>
+    );
+  }
+
+  return (
+    <div className={`mt-2 rounded-lg border ${T.painel}`}>
+      <div className="p-2">
+        <input
+          autoFocus
+          value={busca}
+          onChange={(e) => setBusca(e.target.value)}
+          placeholder="Buscar por serviço, código ou estação..."
+          className={`w-full px-3 py-2 text-sm rounded-md border outline-none focus:border-forja-500 ${T.busca}`}
+        />
+      </div>
+
+      <div className="max-h-64 overflow-y-auto">
+        {isLoading && <div className={`px-3 py-4 text-center text-sm ${T.sub}`}>Carregando...</div>}
+        {!isLoading && grupos.length === 0 && (
+          <div className={`px-3 py-4 text-center text-sm ${T.sub}`}>Nenhum serviço encontrado.</div>
+        )}
+        {grupos.map(([etapa, lista]) => (
+          <div key={etapa}>
+            <div className={`px-3 py-1 text-[10px] uppercase tracking-wide sticky top-0 ${T.grupo}`}>
+              {etapa}
+            </div>
+            {lista.map((t) => (
+              <label
+                key={t.id}
+                className={`flex items-center gap-3 px-3 py-2 text-sm cursor-pointer ${T.opcao}`}
+              >
+                <input
+                  type="checkbox"
+                  checked={marcados.has(t.id)}
+                  onChange={() => alternar(t.id)}
+                  className="accent-forja-500"
+                />
+                <span className={`font-mono text-xs w-8 ${T.cod}`}>{t.codigo}</span>
+                <span className="flex-1">{t.nome}</span>
+              </label>
+            ))}
+          </div>
+        ))}
+      </div>
+
+      <div className={`flex items-center justify-end gap-2 p-2 border-t ${T.rodape}`}>
+        <button type="button" onClick={fechar} className="btn-ghost px-3 py-1.5 text-sm">
+          Fechar
+        </button>
+        <button
+          type="button"
+          onClick={confirmar}
+          disabled={marcados.size === 0}
+          className="btn-primary px-4 py-1.5 text-sm rounded-lg disabled:opacity-40"
+        >
+          Incluir {marcados.size > 0 ? `${marcados.size} etapa${marcados.size > 1 ? 's' : ''}` : 'etapas'}
+        </button>
+      </div>
+    </div>
   );
 }

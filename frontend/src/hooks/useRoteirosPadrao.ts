@@ -30,9 +30,14 @@ export interface RoteiroPadrao {
   operacoes: OperacaoRoteiroPadrao[];
 }
 
+/** Etapa como o PCP deixou: operação do modelo (índice) ou Tipo de Serviço incluído à mão. */
+export type EtapaAplicar = { doRoteiro: number } | { codigoTipoServico: number };
+
 export interface AplicarRoteiroInput {
   roteiroId: string;
   substituir?: boolean;
+  /** Ausente = aplica o modelo inteiro, sem edição. */
+  etapas?: EtapaAplicar[];
 }
 
 const QUERY_KEY = ['roteiros-padrao'] as const;
