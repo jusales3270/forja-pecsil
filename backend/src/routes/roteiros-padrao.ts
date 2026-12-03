@@ -8,14 +8,24 @@
 //   POST /api/roteiros-padrao/:id/aplicar-em-massa — aplica o modelo em
 //   todos os artigos sem roteiro de um tipo (e, se quiser, de um cliente).
 //   Nunca substitui roteiro existente: a exceção o PCP ajusta no artigo.
+//   PUT /api/roteiros-padrao/:id/etapas — grava o modelo como o PCP deixou
+//   (etapas excluídas, incluídas do catálogo, reordenadas).
+//   DELETE /api/roteiros-padrao/:id/ajuste — volta ao modelo original do código.
 // ============================================================
 
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { TipoProduto } from '@prisma/client';
+import { Prisma, TipoProduto } from '@prisma/client';
 import { prisma } from '../db/prisma.js';
-import { ROTEIROS_PADRAO, PASSO_SEQUENCIA, buscarRoteiroPadrao } from '../data/roteiros-padrao.js';
-import { filtroSemRoteiro, operacoesDoRoteiro, resolverTipos } from '../lib/aplicar-roteiro.js';
+import { PASSO_SEQUENCIA, buscarRoteiroPadrao } from '../data/roteiros-padrao.js';
+import {
+  buscarRoteiroEfetivo,
+  editarRoteiro,
+  filtroSemRoteiro,
+  operacoesDoRoteiro,
+  resolverTipos,
+  roteirosEfetivos,
+} from '../lib/aplicar-roteiro.js';
 import { exigirModulo } from '../lib/acessos.js';
 
 const emMassaSchema = z.object({
@@ -23,6 +33,17 @@ const emMassaSchema = z.object({
   clienteId: z.string().uuid().optional().nullable(),
   /** true = só conta e mostra uma amostra, sem gravar */
   simular: z.boolean().default(false),
+});
+
+const salvarEtapasSchema = z.object({
+  etapas: z
+    .array(
+      z.union([
+        z.object({ doRoteiro: z.number().int().nonnegative() }),
+        z.object({ codigoTipoServico: z.number().int() }),
+      ]),
+    )
+    .min(1, 'O roteiro precisa de pelo menos uma etapa'),
 });
 
 /** Artigos gravados por transação: um tipo inteiro (~760) não vira uma transação gigante. */
@@ -33,11 +54,12 @@ export async function roteirosPadraoRoutes(app: FastifyInstance) {
     '/roteiros-padrao',
     { onRequest: [app.authenticate] },
     async () => {
+      const roteiros = await roteirosEfetivos();
       // Resolve os códigos contra o catálogo real, pra devolver o nome do
       // serviço e sinalizar se algum código não está cadastrado.
       const codigos = [
         ...new Set(
-          ROTEIROS_PADRAO.flatMap((r) =>
+          roteiros.flatMap((r) =>
             r.operacoes.flatMap((o) =>
               [o.codigoTipoServico, o.avisaEtapaDoCodigoTipoServico].filter(
                 (c): c is number => c != null,
@@ -53,7 +75,7 @@ export async function roteirosPadraoRoutes(app: FastifyInstance) {
       });
       const porCodigo = new Map(tipos.map((t) => [t.codigo!, t]));
 
-      const data = ROTEIROS_PADRAO.map((roteiro) => {
+      const data = roteiros.map((roteiro) => {
         const operacoes = roteiro.operacoes.map((op, idx) => {
           const tipo = porCodigo.get(op.codigoTipoServico);
           return {
@@ -88,6 +110,9 @@ export async function roteirosPadraoRoutes(app: FastifyInstance) {
           descricao: roteiro.descricao,
           origem: roteiro.origem,
           revisaoPendente: roteiro.revisaoPendente,
+          /** true = o PCP salvou uma versão editada; o modelo do código fica de reserva */
+          ajustado: roteiro.ajustado,
+          ajustadoEm: roteiro.ajustadoEm,
           totalOperacoes: operacoes.length,
           tempoTotalUnitMin: operacoes.reduce(
             (acc, o) => acc + o.tempoUnitMin + o.tempoSetupMin,
@@ -117,7 +142,7 @@ export async function roteirosPadraoRoutes(app: FastifyInstance) {
 
   app.post('/roteiros-padrao/:id/aplicar-em-massa', { onRequest: [exigirModulo('artigos')] }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    const roteiro = buscarRoteiroPadrao(id);
+    const roteiro = await buscarRoteiroEfetivo(id);
     if (!roteiro) return reply.code(404).send({ error: 'roteiro_nao_encontrado', message: 'Roteiro padrão não encontrado' });
     const parsed = emMassaSchema.safeParse(request.body);
     if (!parsed.success) return reply.code(400).send({ error: 'validation_error', message: 'Dados inválidos', issues: parsed.error.issues });
@@ -147,5 +172,40 @@ export async function roteirosPadraoRoutes(app: FastifyInstance) {
     }
     request.log.info({ roteiro: roteiro.id, tipoProduto: parsed.data.tipoProduto, clienteId: parsed.data.clienteId ?? null, aplicados, pessoaId: request.user?.pessoaId }, 'Roteiro padrão aplicado em massa');
     return reply.code(201).send({ data: { roteiro: roteiro.nome, simulado: false, total: alvos.length, aplicados, operacoesPorArtigo: roteiro.operacoes.length } });
+  });
+
+  app.put('/roteiros-padrao/:id/etapas', { onRequest: [exigirModulo('artigos')] }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const atual = await buscarRoteiroEfetivo(id);
+    if (!atual) return reply.code(404).send({ error: 'roteiro_nao_encontrado', message: 'Roteiro padrão não encontrado' });
+    const parsed = salvarEtapasSchema.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ error: 'validation_error', message: 'Dados inválidos', issues: parsed.error.issues });
+    const editado = await editarRoteiro(atual, parsed.data.etapas);
+    if (!editado) return reply.code(400).send({ error: 'validation_error', message: 'Etapa fora do roteiro. Reabra o modal e tente de novo.' });
+    const { faltando } = await resolverTipos(editado);
+    if (faltando.length > 0) {
+      return reply.code(409).send({
+        error: 'tipos_servico_faltando',
+        message: `Tipos de Serviço fora do catálogo (códigos: ${faltando.join(', ')}). Cadastre-os antes de salvar.`,
+        codigosFaltando: faltando,
+      });
+    }
+    const operacoes = editado.operacoes as unknown as Prisma.InputJsonValue;
+    const atualizadoPorId = request.user?.pessoaId ?? null;
+    await prisma.roteiroPadraoAjuste.upsert({
+      where: { roteiroId: id },
+      create: { roteiroId: id, operacoes, atualizadoPorId },
+      update: { operacoes, atualizadoPorId },
+    });
+    request.log.info({ roteiro: id, operacoes: editado.operacoes.length, pessoaId: atualizadoPorId }, 'Roteiro padrão ajustado');
+    return { data: { roteiro: editado.nome, totalOperacoes: editado.operacoes.length } };
+  });
+
+  app.delete('/roteiros-padrao/:id/ajuste', { onRequest: [exigirModulo('artigos')] }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    if (!buscarRoteiroPadrao(id)) return reply.code(404).send({ error: 'roteiro_nao_encontrado', message: 'Roteiro padrão não encontrado' });
+    await prisma.roteiroPadraoAjuste.deleteMany({ where: { roteiroId: id } });
+    request.log.info({ roteiro: id, pessoaId: request.user?.pessoaId }, 'Roteiro padrão restaurado ao original');
+    return reply.code(204).send();
   });
 }

@@ -10,7 +10,10 @@ import { useTheme } from '../../../lib/theme-store';
 import {
   useRoteirosPadrao,
   useAplicarRoteiro,
+  useSalvarRoteiro,
+  useRestaurarRoteiro,
   formatarMinutos,
+  type EtapaAplicar,
   type RoteiroPadrao,
 } from '../../../hooks/useRoteirosPadrao';
 import { useTiposServicoList, type TipoServico } from '../../../hooks/useTiposServico';
@@ -75,6 +78,8 @@ function classesTema(claro: boolean) {
         tempo: 'text-slate-700',
         setup: 'text-slate-500',
         aviso: 'bg-red-50 border-red-300 text-red-900',
+        avisoSalvar: 'bg-amber-50 border-amber-300 text-amber-900',
+        avisoOk: 'bg-emerald-50 border-emerald-300 text-emerald-900',
         badgeConferir: 'bg-amber-100 text-amber-800 border-amber-400',
         badgeFalta: 'bg-red-100 text-red-800 border-red-400',
         badgeInsp: 'bg-purple-100 text-purple-800 border-purple-300',
@@ -110,6 +115,8 @@ function classesTema(claro: boolean) {
         tempo: 'text-neutral-300',
         setup: 'text-neutral-500',
         aviso: 'bg-red-500/10 border-red-500/30 text-red-200',
+        avisoSalvar: 'bg-amber-500/10 border-amber-500/30 text-amber-200',
+        avisoOk: 'bg-emerald-500/10 border-emerald-500/30 text-emerald-200',
         badgeConferir: 'bg-amber-500/15 text-amber-400 border-amber-500/30',
         badgeFalta: 'bg-red-500/15 text-red-400 border-red-500/30',
         badgeInsp: 'bg-purple-500/15 text-purple-400 border-purple-500/30',
@@ -133,14 +140,19 @@ export function AplicarRoteiroModal({
   const { claro } = useTheme();
   const T = classesTema(claro);
 
-  const { data: roteiros, isLoading } = useRoteirosPadrao();
+  const { data: roteiros, isLoading, refetch } = useRoteirosPadrao();
   const aplicar = useAplicarRoteiro(artigoId);
+  const salvar = useSalvarRoteiro();
+  const restaurar = useRestaurarRoteiro();
+  const ocupado = aplicar.isPending || salvar.isPending || restaurar.isPending;
 
   const [selecionadoId, setSelecionadoId] = useState<string | null>(null);
   const [erro, setErro] = useState<string | null>(null);
   const [precisaConfirmar, setPrecisaConfirmar] = useState(false);
 
   const [etapas, setEtapas] = useState<EtapaLinha[]>([]);
+  const [salvoMsg, setSalvoMsg] = useState<string | null>(null);
+  const [confirmarRestaurar, setConfirmarRestaurar] = useState(false);
   const proximaChave = useRef(0);
   const editorRef = useRef<HTMLDivElement>(null);
 
@@ -161,6 +173,47 @@ export function AplicarRoteiroModal({
     setEtapas(novas);
     setPrecisaConfirmar(false);
     setErro(null);
+    setSalvoMsg(null);
+    setConfirmarRestaurar(false);
+  }
+
+  const etapasParaEnviar = (): EtapaAplicar[] =>
+    etapas.map((e) =>
+      e.doRoteiro != null ? { doRoteiro: e.doRoteiro } : { codigoTipoServico: e.codigoTipoServico },
+    );
+
+  /** Depois de gravar ou restaurar, a tela passa a mostrar o roteiro como ficou no servidor. */
+  async function recarregar(roteiroId: string, msg: string) {
+    const { data } = await refetch();
+    const atualizado = data?.find((r) => r.id === roteiroId);
+    if (atualizado) mudarEtapas(linhasDoRoteiro(atualizado));
+    setSalvoMsg(msg);
+  }
+
+  async function handleSalvar() {
+    if (!selecionado || etapas.length === 0) return;
+    setErro(null);
+    try {
+      await salvar.mutateAsync({ roteiroId: selecionado.id, etapas: etapasParaEnviar() });
+      await recarregar(selecionado.id, 'Roteiro salvo. Vale para os próximos artigos em que ele for aplicado.');
+    } catch (e: any) {
+      setErro(e?.response?.data?.message ?? 'Erro ao salvar o roteiro. Tente novamente.');
+    }
+  }
+
+  async function handleRestaurar() {
+    if (!selecionado) return;
+    if (!confirmarRestaurar) {
+      setConfirmarRestaurar(true);
+      return;
+    }
+    setErro(null);
+    try {
+      await restaurar.mutateAsync(selecionado.id);
+      await recarregar(selecionado.id, 'Roteiro voltou ao modelo original.');
+    } catch (e: any) {
+      setErro(e?.response?.data?.message ?? 'Erro ao restaurar o roteiro. Tente novamente.');
+    }
   }
 
   function mover(idx: number, delta: number) {
@@ -196,11 +249,7 @@ export function AplicarRoteiroModal({
       await aplicar.mutateAsync({
         roteiroId: selecionado.id,
         substituir,
-        etapas: editado
-          ? etapas.map((e) =>
-              e.doRoteiro != null ? { doRoteiro: e.doRoteiro } : { codigoTipoServico: e.codigoTipoServico },
-            )
-          : undefined,
+        etapas: editado ? etapasParaEnviar() : undefined,
       });
       onClose();
     } catch (e: any) {
@@ -218,21 +267,21 @@ export function AplicarRoteiroModal({
   return (
     <Modal
       open
-      onClose={aplicar.isPending ? () => {} : onClose}
+      onClose={ocupado ? () => {} : onClose}
       title="Aplicar roteiro padrão"
       size="lg"
       footer={
         <>
           <button
             onClick={onClose}
-            disabled={aplicar.isPending}
+            disabled={ocupado}
             className="btn-ghost px-4 py-2 text-sm"
           >
             Cancelar
           </button>
           <button
             onClick={() => handleAplicar(precisaConfirmar)}
-            disabled={!selecionado || etapas.length === 0 || aplicar.isPending}
+            disabled={!selecionado || etapas.length === 0 || ocupado}
             className={`px-5 py-2 text-sm font-medium rounded-lg transition disabled:opacity-40 ${
               precisaConfirmar
                 ? 'bg-red-600 hover:bg-red-700 text-white'
@@ -255,7 +304,8 @@ export function AplicarRoteiroModal({
       <div className="space-y-4">
         <p className={`text-sm ${T.texto}`}>
           Escolha um modelo de processo. Ao clicar nele, as etapas abrem logo
-          abaixo: dá pra tirar, incluir outras e mudar a ordem antes de aplicar.
+          abaixo: dá pra tirar, incluir outras e mudar a ordem. Use “Salvar
+          alterações no roteiro” para que o modelo fique assim nos próximos artigos.
           Tempos e instruções podem ser ajustados depois, operação a operação.
         </p>
 
@@ -288,9 +338,7 @@ export function AplicarRoteiroModal({
                     return;
                   }
                   setSelecionadoId(r.id);
-                  setEtapas(linhasDoRoteiro(r));
-                  setPrecisaConfirmar(false);
-                  setErro(null);
+                  mudarEtapas(linhasDoRoteiro(r));
                 }}
               />
             ))}
@@ -432,6 +480,47 @@ export function AplicarRoteiroModal({
 
             <SeletorEtapas T={T} onIncluir={incluir} />
 
+            {editado && (
+              <div className={`mt-3 px-3 py-2 rounded-lg border text-sm flex flex-wrap items-center justify-between gap-2 ${T.avisoSalvar}`}>
+                <span>Alterações ainda não gravadas no roteiro.</span>
+                <button
+                  type="button"
+                  onClick={handleSalvar}
+                  disabled={etapas.length === 0 || ocupado}
+                  className="btn-primary px-4 py-1.5 text-sm rounded-lg disabled:opacity-40"
+                >
+                  {salvar.isPending ? 'Salvando...' : 'Salvar alterações no roteiro'}
+                </button>
+              </div>
+            )}
+
+            {salvoMsg && !editado && (
+              <div className={`mt-3 px-3 py-2 rounded-lg border text-sm ${T.avisoOk}`}>{salvoMsg}</div>
+            )}
+
+            {selecionado.ajustado && !editado && (
+              <div className={`mt-2 text-xs flex flex-wrap items-center gap-2 ${T.sub}`}>
+                <span>
+                  Versão editada pelo PCP
+                  {selecionado.ajustadoEm &&
+                    ` em ${new Date(selecionado.ajustadoEm).toLocaleDateString('pt-BR')}`}
+                  .
+                </span>
+                <button
+                  type="button"
+                  onClick={handleRestaurar}
+                  disabled={ocupado}
+                  className={`underline ${confirmarRestaurar ? 'text-red-500 font-medium' : ''}`}
+                >
+                  {restaurar.isPending
+                    ? 'Restaurando...'
+                    : confirmarRestaurar
+                      ? 'Clique de novo para voltar ao modelo original'
+                      : 'restaurar original'}
+                </button>
+              </div>
+            )}
+
             <p className={`text-[11px] mt-2 ${T.sub}`}>Origem: {selecionado.origem}</p>
           </div>
         )}
@@ -464,6 +553,14 @@ function CardRoteiro({
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <span className={`font-medium ${T.cardTitulo}`}>{roteiro.nome}</span>
+            {roteiro.ajustado && (
+              <span
+                className={`px-1.5 py-0.5 text-[9px] uppercase border rounded ${T.badgeNova}`}
+                title="Etapas ajustadas e salvas pelo PCP"
+              >
+                editado
+              </span>
+            )}
             {roteiro.revisaoPendente && (
               <span
                 className={`px-1.5 py-0.5 text-[9px] uppercase border rounded ${T.badgeConferir}`}

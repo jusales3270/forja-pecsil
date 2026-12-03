@@ -14,8 +14,7 @@ import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { Prisma } from '@prisma/client';
 import { prisma } from '../db/prisma.js';
-import { buscarRoteiroPadrao } from '../data/roteiros-padrao.js';
-import { editarRoteiro, operacoesDoRoteiro, resolverTipos } from '../lib/aplicar-roteiro.js';
+import { buscarRoteiroEfetivo, editarRoteiro, operacoesDoRoteiro, resolverTipos } from '../lib/aplicar-roteiro.js';
 import { exigirModulo } from '../lib/acessos.js';
 
 const criarOperacaoSchema = z.object({
@@ -382,7 +381,7 @@ export async function operacoesArtigoRoutes(app: FastifyInstance) {
         });
       }
 
-      const modelo = buscarRoteiroPadrao(parsed.data.roteiroId);
+      const modelo = await buscarRoteiroEfetivo(parsed.data.roteiroId);
       if (!modelo) {
         return reply.code(404).send({
           error: 'roteiro_nao_encontrado',

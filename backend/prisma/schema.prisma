@@ -341,6 +341,23 @@ model TipoServico {
 }
 
 // ============================================================
+// ROTEIRO PADRÃO — AJUSTE DO PCP
+// ============================================================
+
+/// Versão de um roteiro padrão editada pelo PCP no modal de aplicar.
+/// O modelo original vive em código (src/data/roteiros-padrao.ts); quando
+/// existe ajuste, ele substitui as operações do modelo por inteiro.
+model RoteiroPadraoAjuste {
+  roteiroId       String   @id @map("roteiro_id")
+  /// OperacaoRoteiroPadrao[] completas, na ordem do processo
+  operacoes       Json
+  atualizadoPorId String?  @map("atualizado_por_id")
+  atualizadoEm    DateTime @updatedAt @map("atualizado_em")
+
+  @@map("roteiros_padrao_ajustes")
+}
+
+// ============================================================
 // TOLERÂNCIA GERAL CLIENTE (NOVO)
 // ============================================================
 

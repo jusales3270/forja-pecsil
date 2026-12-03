@@ -24,6 +24,9 @@ export interface RoteiroPadrao {
   descricao: string;
   origem: string;
   revisaoPendente: boolean;
+  /** true = o PCP salvou uma versão editada deste modelo */
+  ajustado: boolean;
+  ajustadoEm: string | null;
   totalOperacoes: number;
   tempoTotalUnitMin: number;
   temPendencia: boolean;
@@ -66,6 +69,28 @@ export function useAplicarRoteiro(artigoId: string) {
       qc.invalidateQueries({ queryKey: ['operacoes', artigoId] });
       qc.invalidateQueries({ queryKey: ['artigos', 'detail', artigoId] });
     },
+  });
+}
+
+/** Grava o modelo como o PCP deixou no modal; vale pros próximos artigos. */
+export function useSalvarRoteiro() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ roteiroId, etapas }: { roteiroId: string; etapas: EtapaAplicar[] }) => {
+      await api.put(`/roteiros-padrao/${roteiroId}/etapas`, { etapas });
+    },
+    onSuccess: () => qc.invalidateQueries({ queryKey: QUERY_KEY }),
+  });
+}
+
+/** Descarta a versão salva e volta ao modelo original. */
+export function useRestaurarRoteiro() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: async (roteiroId: string) => {
+      await api.delete(`/roteiros-padrao/${roteiroId}/ajuste`);
+    },
+    onSuccess: () => qc.invalidateQueries({ queryKey: QUERY_KEY }),
   });
 }
 

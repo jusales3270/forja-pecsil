@@ -312,4 +312,54 @@ describe('Roteiros Padrão — Catálogo e Aplicação', () => {
     assert.equal(vazio.statusCode, 400);
   });
 
+  test('Salva o roteiro editado, aplica a versão salva e restaura o original', async () => {
+    const headers = { authorization: `Bearer ${token}` };
+    const modelo = buscarRoteiroPadrao('fundicao-grv')!;
+    const incluido = modelo.operacoes[0].codigoTipoServico;
+    try {
+      const salvo = await app.inject({
+        method: 'PUT',
+        url: '/api/roteiros-padrao/fundicao-grv/etapas',
+        headers,
+        payload: { etapas: [{ doRoteiro: 1 }, { codigoTipoServico: incluido }] },
+      });
+      assert.equal(salvo.statusCode, 200);
+
+      const lista = (await app.inject({ method: 'GET', url: '/api/roteiros-padrao', headers })).json().data;
+      const ajustado = lista.find((r: any) => r.id === 'fundicao-grv');
+      assert.equal(ajustado.ajustado, true);
+      assert.equal(ajustado.totalOperacoes, 2);
+      assert.equal(ajustado.operacoes[0].observacoes, modelo.operacoes[1].observacoes);
+
+      // Sem etapas no corpo, aplicar usa a versão salva.
+      const aplicado = await app.inject({
+        method: 'POST',
+        url: `/api/artigos/${artigoId}/operacoes/aplicar-roteiro`,
+        headers,
+        payload: { roteiroId: 'fundicao-grv', substituir: true },
+      });
+      assert.equal(aplicado.statusCode, 201);
+      assert.equal(aplicado.json().meta.criadas, 2);
+
+      // Índices passam a valer sobre a versão salva.
+      const reeditado = await app.inject({
+        method: 'PUT',
+        url: '/api/roteiros-padrao/fundicao-grv/etapas',
+        headers,
+        payload: { etapas: [{ doRoteiro: 2 }] },
+      });
+      assert.equal(reeditado.statusCode, 400);
+
+      const restaurado = await app.inject({ method: 'DELETE', url: '/api/roteiros-padrao/fundicao-grv/ajuste', headers });
+      assert.equal(restaurado.statusCode, 204);
+      const original = (await app.inject({ method: 'GET', url: '/api/roteiros-padrao', headers }))
+        .json()
+        .data.find((r: any) => r.id === 'fundicao-grv');
+      assert.equal(original.ajustado, false);
+      assert.equal(original.totalOperacoes, modelo.operacoes.length);
+    } finally {
+      await prisma.roteiroPadraoAjuste.deleteMany({ where: { roteiroId: 'fundicao-grv' } });
+    }
+  });
+
 });

@@ -7,9 +7,47 @@
 // herda o destino no tótem.
 // ============================================================
 
-import type { Prisma, TipoServico } from '@prisma/client';
+import { Prisma, type TipoServico } from '@prisma/client';
 import { prisma } from '../db/prisma.js';
-import { PASSO_SEQUENCIA, type RoteiroPadrao } from '../data/roteiros-padrao.js';
+import {
+  PASSO_SEQUENCIA,
+  ROTEIROS_PADRAO,
+  type OperacaoRoteiroPadrao,
+  type RoteiroPadrao,
+} from '../data/roteiros-padrao.js';
+
+/** Roteiro como vale hoje: o modelo do código ou, se o PCP salvou, a versão dele. */
+export type RoteiroEfetivo = RoteiroPadrao & { ajustado: boolean; ajustadoEm: Date | null };
+
+/** Ajustes salvos pelo PCP, por roteiro. Sem a tabela (migration ainda não rodou) vale o código. */
+async function carregarAjustes() {
+  try {
+    const ajustes = await prisma.roteiroPadraoAjuste.findMany();
+    return new Map(ajustes.map((a) => [a.roteiroId, a]));
+  } catch (err) {
+    if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === 'P2021') return new Map();
+    throw err;
+  }
+}
+
+function aplicarAjuste(roteiro: RoteiroPadrao, ajuste?: { operacoes: Prisma.JsonValue; atualizadoEm: Date }): RoteiroEfetivo {
+  if (!ajuste) return { ...roteiro, ajustado: false, ajustadoEm: null };
+  return {
+    ...roteiro,
+    operacoes: ajuste.operacoes as unknown as OperacaoRoteiroPadrao[],
+    ajustado: true,
+    ajustadoEm: ajuste.atualizadoEm,
+  };
+}
+
+export async function roteirosEfetivos(): Promise<RoteiroEfetivo[]> {
+  const ajustes = await carregarAjustes();
+  return ROTEIROS_PADRAO.map((r) => aplicarAjuste(r, ajustes.get(r.id)));
+}
+
+export async function buscarRoteiroEfetivo(id: string): Promise<RoteiroEfetivo | undefined> {
+  return (await roteirosEfetivos()).find((r) => r.id === id);
+}
 
 export function codigosDoRoteiro(roteiro: RoteiroPadrao): number[] {
   return [
@@ -40,7 +78,7 @@ export type EtapaEditada = { doRoteiro: number } | { codigoTipoServico: number }
  * entra sem tempo nem instrução (o PCP completa depois, na operação) e herda
  * do catálogo se exige inspeção. Devolve null se algum índice não existe.
  */
-export async function editarRoteiro(roteiro: RoteiroPadrao, etapas: EtapaEditada[]): Promise<RoteiroPadrao | null> {
+export async function editarRoteiro<R extends RoteiroPadrao>(roteiro: R, etapas: EtapaEditada[]): Promise<R | null> {
   if (etapas.some((e) => 'doRoteiro' in e && !roteiro.operacoes[e.doRoteiro])) return null;
   const incluidos = etapas.flatMap((e) => ('codigoTipoServico' in e ? [e.codigoTipoServico] : []));
   const tipos = incluidos.length
